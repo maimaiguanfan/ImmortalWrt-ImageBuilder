@@ -1,0 +1,107 @@
+name: Build with ImmortalWrt Image Builder
+on:
+  workflow_call:
+    inputs:
+      device:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      packages:
+        type: string
+        required: true
+      maofan:
+        type: boolean
+        required: true
+      lucky:
+        type: string
+        required: true
+      usb:
+        type: boolean
+        required: true
+      ram:
+        type: string
+        default: "512"
+      ubi_size:
+        type: string
+        default: ""
+      nmbm:
+        type: string
+        default: raw
+      nmbm_params:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libncurses-dev \
+            libssl-dev zlib1g-dev gawk gettext git wget curl unzip rsync file bzip2 \
+            zstd xz-utils device-tree-compiler squashfs-tools fakeroot \
+            python3-cryptography python3-setuptools python3-pyelftools
+      - name: 检查工作流预设和本地测试
+        run: |
+          /usr/bin/python3 scripts/sync-workflows.py --check
+          /usr/bin/python3 -m unittest discover -s tests
+      - name: 每周轮换下载缓存
+        id: period
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache
+          key: filogic-v1-${{ inputs.version }}-${{ steps.period.outputs.week }}
+          restore-keys: |
+            filogic-v1-${{ inputs.version }}-
+      - name: 下载、验签、打包及解包验证
+        env:
+          DEVICE: ${{ inputs.device }}
+          RELEASE: ${{ inputs.version }}
+          PACKAGE_TEXT: ${{ inputs.packages }}
+          USE_MAOFAN: ${{ inputs.maofan }}
+          LUCKY_CHANNEL: ${{ inputs.lucky }}
+          USB_CPE: ${{ inputs.usb }}
+          RAM_MIB: ${{ inputs.ram }}
+          UBI_SIZE: ${{ inputs.ubi_size }}
+          MAPPING: ${{ inputs.nmbm }}
+          MAPPING_PARAMS: ${{ inputs.nmbm_params }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$USE_MAOFAN" == true ]]; then flags+=(--maofan); else flags+=(--no-maofan); fi
+          if [[ "$USB_CPE" == true ]]; then flags+=(--usb); else flags+=(--no-usb); fi
+          /usr/bin/python3 -u scripts/build.py "$DEVICE" --version="$RELEASE" \
+            --packages="$PACKAGE_TEXT" --lucky="$LUCKY_CHANNEL" "${flags[@]}" \
+            --ram="$RAM_MIB" --ubi-size="$UBI_SIZE" \
+            --nmbm="$MAPPING" --nmbm-params="$MAPPING_PARAMS"
+          (
+            cd dist/*/
+            sha256sum -c SHA256SUMS
+            {
+              echo '### 构建和校验结果'
+              echo '~~~'
+              if [[ -f layout.txt ]]; then cat layout.txt; fi
+              cat verify.log SHA256SUMS
+              echo '~~~'
+            } >> "$GITHUB_STEP_SUMMARY"
+          )
+      - name: 保存已校验固件和构建清单
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.device }}-${{ inputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -1,0 +1,14 @@
+#!/bin/sh
+
+[ -f /www/luci-static/maofan/cascade.css ] || exit 0
+
+case "$(uci -q get luci.main.mediaurlbase)" in
+	''|/luci-static/bootstrap|/luci-static/argon)
+		uci set luci.main.mediaurlbase=/luci-static/maofan || exit 1
+		;;
+esac
+
+if [ ! -d /www/luci-static/argon ]; then
+	uci -q delete luci.themes.Argon
+fi
+uci commit luci

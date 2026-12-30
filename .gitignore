@@ -1,0 +1,11 @@
+/.work/
+/.cache/
+/dist/
+__pycache__/
+*.py[cod]
+.venv/
+*.apk
+*.itb
+*.bin
+*.pem
+.env

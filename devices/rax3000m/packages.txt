@@ -1,0 +1,8 @@
+luci-app-adblock-fast luci-app-arpbind luci-app-filemanager
+luci-app-upnp luci-app-vlmcsd luci-app-wol
+luci-proto-wireguard luci-proto-gre
+luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn
+luci-app-easytier
+bash curl gawk grep sed coreutils-sort ip-full ruby ruby-yaml unzip luci-compat libuci-lua
+kmod-inet-diag kmod-nf-tproxy kmod-nft-tproxy
+kmod-tcp-bbr luci-app-ttyd
