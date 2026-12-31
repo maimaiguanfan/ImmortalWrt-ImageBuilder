@@ -187,6 +187,23 @@ def _epoch(date):
     return int(datetime.fromisoformat(date.replace("Z", "+00:00")).timestamp())
 
 
+def _stun_version(makefile, stun):
+    # The STUN tool is versioned independently of the three LuCI release IPKs.
+    # Neither the downloaded Makefile nor the ARM program runs on the build host.
+    def field(name, pattern):
+        values = re.findall(rf"^{name}[ \t]*:=[ \t]*(.*)$", makefile, re.M)
+        if len(values) != 1 or not re.fullmatch(pattern, values[0].strip(), re.ASCII):
+            raise ValueError(f"Unexpected MaoFan STUN {name}")
+        return values[0].strip()
+
+    field("PKG_NAME", "maofan-stun")
+    version = field("PKG_VERSION", r"\d+\.\d+\.\d+")
+    release = field("PKG_RELEASE", r"\d+")
+    if b"\0" + version.encode() + b"\0" not in stun:
+        raise ValueError("MaoFan STUN executable and Makefile versions differ")
+    return f"{version}-r{release}"
+
+
 def _maofan(apk, out, files, cache, temp):
     release = json.loads(_read(f"https://api.github.com/repos/{MAOFAN}/releases/latest"))
     tag = release["tag_name"]
@@ -230,11 +247,13 @@ def _maofan(apk, out, files, cache, temp):
     stun = asset("maofan-stun-linux-arm64")
     if stun[:6] != b"\x7fELF\x02\x01" or stun[18:20] != b"\xb7\x00":
         raise ValueError("Expected a 64-bit ARM MaoFan STUN executable")
-    _package(apk, out, temp, "maofan-stun", version, epoch, MAOFAN,
+    url = f"https://raw.githubusercontent.com/{MAOFAN}/{tag}/packages/maofan-stun/Makefile"
+    stun_version = _stun_version(_read(url).decode(), stun)
+    _package(apk, out, temp, "maofan-stun", stun_version, epoch, MAOFAN,
              {"usr/libexec/maofan-stun": stun}, [], {}, arch="aarch64_cortex-a53")
     _write(files / "etc/uci-defaults/99-maofan-theme",
            Path(__file__).with_name("99-maofan-theme").read_bytes(), 0o755)
-    return {"tag": tag, "version": version, "assets": used}
+    return {"tag": tag, "version": version, "stun_version": stun_version, "assets": used}
 
 
 def _easytier(apk, out, cache, temp, chinese):

@@ -1,4 +1,4 @@
-"""RAX3000M NAND: validate the stock trees, patch a scratch DTBO, then verify the FIT."""
+"""RAX3000M NAND parameters, stock tree validation and FIT-root overlay handling."""
 
 import gzip
 import hashlib
@@ -6,6 +6,13 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+
+# Shared by the dispatch generator and the local --modified shortcut.
+MODIFIED = {
+    "volume_layout": "split", "ram": "1024", "ubi_size": "490MiB",
+    "nmbm": "custom", "nmbm_params": "ratio=1,blocks=64",
+}
+RAX_VERSION = "25.12.3"
 
 BOARD = "mt7981b-cmcc-rax3000m"
 NAND, EMMC = BOARD + "-nand", BOARD + "-emmc"
@@ -145,7 +152,10 @@ def _check_tree(base, overlay, ram, size, mapping):
 
 
 class Layout:
-    def __init__(self, ram="512", ubi_size="", mode="raw", params=""):
+    def __init__(self, ram="512", ubi_size="", mode="raw", params="", volume_layout="fit"):
+        _require(volume_layout in ("fit", "split"), "不支持的 UBI 卷布局")
+        self.volume_layout = volume_layout
+        self.split = volume_layout == "split"
         _require(ram in ("512", "1024"), "内存容量只支持 512 或 1024 MiB")
         self.ram = int(ram)
         self.size = _size(ubi_size)
@@ -159,12 +169,17 @@ class Layout:
 
     @property
     def tag(self):
-        if self.ram == 512 and self.size == STOCK and not self.mapping:
+        # Keep the metadata understood by existing 512rom-490m upgrade scripts.
+        if (self.split and self.ram == 1024 and self.size == (490 << 20)
+                and self.mapping == _mapping("custom", "1,64")):
+            return "512rom-490m-nmbm"
+        if not self.split and self.ram == 512 and self.size == STOCK and not self.mapping:
             return "stock"
         suffix = "raw"
         if self.mapping:
             suffix = "nmbm-" + hashlib.sha256(repr(self.mapping).encode()).hexdigest()[:12]
-        return f"{self.ram}m-ubi{self.size:x}-{suffix}"
+        prefix = "split-" if self.split else ""
+        return f"{prefix}{self.ram}m-ubi{self.size:x}-{suffix}"
 
     @property
     def fields(self) -> dict[str, str]:
@@ -178,7 +193,7 @@ class Layout:
                 params.append("range=" + "+".join(ranges))
             if OOB in self.mapping:
                 params.append(f"oob={self.mapping[OOB][0]}")
-        return {"ram": str(self.ram), "ubi_size": hex(self.size), "nmbm": self.mode,
+        return {"volume_layout": self.volume_layout, "ram": str(self.ram), "ubi_size": hex(self.size), "nmbm": self.mode,
                 "nmbm_params": ",".join(params)}
 
     @property
@@ -188,7 +203,9 @@ class Layout:
             f"NAND 启动内存    {self.ram} MiB",
             f"UBI 起点    {START:#x}    长度    {self.size:#x} ({self.size / 2**20:g} MiB)",
             f"UBI 终点（不含）    {START + self.size:#x}    擦除块    128 KiB",
-            f"NAND 模式    {self.mode}    启动配置    config-1#{NAND}",
+            f"NAND 模式    {self.mode}",
+            ("三卷 kernel / rootfs / rootfs_data    sysupgrade.bin    config-1" if self.split
+             else f"fit 启动卷    sysupgrade.itb    config-1#{NAND}"),
         ]
         for name, values in self.mapping.items():
             fmt = hex if name == RANGES else str
@@ -197,11 +214,12 @@ class Layout:
             lines.append("仅用于已有兼容 NMBM 映射表的设备，不创建映射表。请核对映射后的可用容量。")
         if self.tag != "stock":
             lines.append("仅适配对应布局的 NAND 设备。机型检查无法区分内存、分区和映射方式。")
-        lines.append("升级前请核对实机和 U-Boot 的分区边界、映射方式及 fit 启动卷。静态检查无法验证硬件。")
+        lines.append("升级前请核对实机和 U-Boot 的分区边界、映射方式及启动卷。静态检查无法验证硬件。")
         return "\n".join(lines) + "\n"
 
     def prepare(self, kdir: Path):
         """Run on an isolated Image Builder before make image."""
+        _require(not self.split, "三卷布局需要独立内核 FIT")
         base, overlay = kdir / BASE_FILE, kdir / NAND_FILE
         _check_tree(base, overlay, 512, STOCK, {})
         if self.tag != "stock":
@@ -228,6 +246,7 @@ class Layout:
 
     def verify(self, image: Path, kdir: Path):
         """Check selected boot components against the prepared files and merge the final DTs."""
+        _require(not self.split, "三卷布局不能使用 ITB")
         blob = image.read_bytes()
 
         def extract(name, filename):
@@ -249,14 +268,17 @@ class Layout:
             _require(_run("fdtget", image, "/configurations/" + path, prop) == value, f"FIT {name}")
 
         kernel = gzip.decompress(extract("kernel-1", KERNEL_FILE))
-        if self.size > STOCK:
-            _require(b"W25N04KV" in kernel, "内核缺少 W25N04KV 标识")
-        if self.mapping:
-            _require(b"NMBM has been successfully attached" in kernel and
-                     all(name.encode() in kernel for name in self.mapping), "内核缺少 NMBM 支持标识")
+        self.check_kernel(kernel)
         extract("fdt-" + EMMC, EMMC_FILE)
         with tempfile.TemporaryDirectory() as tmp:
             base, overlay = Path(tmp) / BASE_FILE, Path(tmp) / NAND_FILE
             base.write_bytes(extract("fdt-1", BASE_FILE))
             overlay.write_bytes(extract("fdt-" + NAND, NAND_FILE))
             _check_tree(base, overlay, self.ram, self.size, self.mapping)
+
+    def check_kernel(self, kernel):
+        if self.size > STOCK:
+            _require(b"W25N04KV" in kernel, "内核缺少 W25N04KV 标识")
+        if self.mapping:
+            _require(b"NMBM has been successfully attached" in kernel and
+                     all(name.encode() in kernel for name in self.mapping), "内核缺少 NMBM 支持标识")

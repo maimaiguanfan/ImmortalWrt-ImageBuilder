@@ -61,6 +61,52 @@ class Addons(unittest.TestCase):
             addons.prepare(None, self.temp, self.temp, self.temp,
                            maofan=True, easytier=False, chinese=False)
 
+    def test_maofan_packages_independently_versioned_stun(self):
+        stun = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x001.3.1\0"
+        assets = {"maofan-stun-linux-arm64": stun, "maofan-screen_1.3.6-r1_aarch64.ipk": b"unused"}
+        ipks = ("luci-app-maofan", "luci-theme-maofan", "maofan-data")
+        for name in ipks:
+            control = (f"Package: {name}\nVersion: 1.3.6-r1\nArchitecture: all\n"
+                       "License: Apache-2.0\nDepends: luci-base\n")
+            assets[f"{name}_1.3.6-r1_all.ipk"] = archive({
+                "control.tar.gz": archive({"control": control.encode()}),
+                "data.tar.gz": archive({"usr/share/maofan/file": b"ok"}),
+            })
+        assets["SHA256SUMS.txt"] = "".join(f"{addons._sha(v)}  {k}\n" for k, v in assets.items()).encode()
+        release = {"tag_name": "v1.3.6", "published_at": "2026-12-30T00:00:00Z", "assets": [
+            {"name": k, "digest": "sha256:" + addons._sha(v)} for k, v in assets.items()
+        ]}
+        for payload in assets.values():
+            (self.temp / addons._sha(payload)).write_bytes(payload)
+        raw = f"https://raw.githubusercontent.com/{addons.MAOFAN}/v1.3.6"
+        responses = {
+            f"https://api.github.com/repos/{addons.MAOFAN}/releases/latest": json.dumps(release).encode(),
+            f"{raw}/LICENSE": b"license", f"{raw}/NOTICE": b"notice",
+            f"{raw}/packages/maofan-stun/Makefile":
+                b"PKG_NAME:=maofan-stun\nPKG_VERSION:=1.3.1\nPKG_RELEASE:=1\n",
+        }
+        with patch.object(addons, "_read", side_effect=responses.__getitem__), \
+                patch.object(addons, "_package") as pack:
+            sources = addons.prepare(None, self.temp, self.temp, self.temp,
+                                     maofan=True, easytier=False, chinese=False)["maofan"]
+        self.assertEqual(sources["version"], "1.3.6-r1")
+        self.assertEqual(sources["stun_version"], "1.3.1-r1")
+        self.assertEqual(len(sources["assets"]), 4)
+        self.assertEqual([call.args[3:5] for call in pack.call_args_list],
+                         [(name, "1.3.6-r1") for name in ipks] + [("maofan-stun", "1.3.1-r1")])
+        self.assertEqual(pack.call_args.args[7], {"usr/libexec/maofan-stun": stun})
+
+    def test_maofan_stun_version_must_match_the_binary(self):
+        makefile = "PKG_NAME:=maofan-stun\nPKG_VERSION:=2.0.0\nPKG_RELEASE:=3\n"
+        binary = b"\0" + b"2.0.0\0"
+        self.assertEqual(addons._stun_version(makefile, binary), "2.0.0-r3")
+        with self.assertRaisesRegex(ValueError, "versions differ"):
+            addons._stun_version(makefile, b"\0v2.0.0\0")
+        for bad in (makefile + "PKG_RELEASE:=4", makefile.replace(":=3", ":=$(shell false)"),
+                    makefile.replace("maofan-stun", "maofan-screen")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                addons._stun_version(bad, binary)
+
     def test_tar_validation(self):
         for member in ({"/etc/config": b""}, {"./usr/../x": b""}, {"usr/x": "/etc"},
                        {"./etc//init.d/test": b""}):

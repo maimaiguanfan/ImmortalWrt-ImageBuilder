@@ -10,6 +10,7 @@ from downloads import ARCH, ROOT, require
 import lucky
 
 PROFILES = {"rax3000m": "cmcc_rax3000m", "tr3000": "cudy_tr3000-256mb-v1"}
+PRESETS = {**{device: device for device in PROFILES}, "custom": "tr3000"}
 MAOFAN = ("luci-theme-maofan", "luci-app-maofan", "maofan-data", "maofan-stun")
 ET = "luci-app-easytier"
 ET_ZH = "luci-i18n-easytier-zh-cn"
@@ -17,7 +18,7 @@ USB = (ROOT / "packages/usb-5g-cpe.txt").read_text().split()
 
 
 def preset(device):
-    return (ROOT / "devices" / device / "packages.txt").read_text().strip()
+    return (ROOT / "devices" / PRESETS[device] / "packages.txt").read_text().strip()
 
 
 def tokens(text, maofan, channel, usb, device):

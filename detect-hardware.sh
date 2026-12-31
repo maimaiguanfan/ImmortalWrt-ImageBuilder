@@ -1,6 +1,6 @@
 #!/bin/sh
 # 在当前正常启动的路由器上运行，或从电脑执行 ssh root@路由器 'sh -s' < detect-hardware.sh
-# 仅读取 Linux 的设备树、sysfs、挂载状态及内核日志。不会读写裸闪存。
+# 仅读取 Linux 的设备树、sysfs、挂载状态、环境分区位置及内核日志。不会读写裸闪存。
 set -eu
 export LC_ALL=C
 root=''
@@ -44,7 +44,7 @@ case "$board" in
     cudy,tr3000-256mb-v1) echo '请使用 Cudy TR3000 256MB 工作流，无需填写 RAX3000M 硬件参数。'; exit 0 ;;
     *) stop '不支持此设备。' ;;
 esac
-printf '仅检查当前 Linux。刷机前仍需确认 U-Boot 和恢复环境使用相同的映射方式、分区及 fit 卷。\n'
+printf '仅检查当前 Linux。刷机前仍需确认 U-Boot 和恢复环境使用相同的映射方式、分区和系统卷。\n'
 tr '\000' '\n' < "$dt/compatible" | grep -qx 'cmcc,rax3000m' ||
     stop '运行设备树与 RAX3000M 不匹配。'
 ram_cells=$(cells "$dt/memory@40000000/reg" | tr '\n' ' ')
@@ -56,24 +56,62 @@ esac
 bounded "$mem" "$((ram * 896))" "$((ram * 1024))" ||
     stop 'Linux 可用内存与设备树不符，请检查 BL2 和 U-Boot。'
 
-# 通过 rootdisk 的 phandle 确认当前引导的 NAND，不能单凭 mtd 编号判断。
+# FIT 与分卷共用一套 NAND 边界检查。缺少 rootdisk 本身不能证明是分卷。
 part=''
-[ -s "$dt/chosen/rootdisk" ] || stop '设备树缺少 rootdisk。'
 for p in "$mtd"/mtd[0-9]*; do
     [ "$(attr "$p/name")" = ubi ] || continue
-    [ "$(attr "$p/type")" = nand ] || continue
-    vol="$p/of_node/volumes/ubi-volume-fit"
-    cmp -s "$dt/chosen/rootdisk" "$vol/phandle" || continue
-    [ "$(dt_string "$vol/volname")" = fit ] || continue
-    [ -z "$part" ] || stop '发现多个活动 NAND。'
+    [ "$(attr "$p/type")" = nand ] || stop 'ubi 分区不在 NAND 上。'
+    [ -z "$part" ] || stop '发现多个 ubi 分区。'
     part=$p
 done
-[ -n "$part" ] || stop '未找到 rootdisk 指向的 NAND fit 卷，可能是 eMMC 或其他分区布局。'
+if [ -z "$part" ] || [ ! -d "$part/of_node" ]; then
+    stop '未找到带设备树节点的 NAND ubi 分区。'
+fi
 parts=$(readlink -f "$part/of_node/..")
 spi=${parts%/*}
 [ "$(dt_string "$spi/compatible")" = spi-nand ] || stop '未确认 SPI NAND。'
 [ "$(dt_string "$parts/compatible")" = fixed-partitions ] || stop '分区格式不匹配。'
-[ "$(dt_string "$part/of_node/compatible")" = linux,ubi ] || stop '未确认 linux,ubi。'
+if [ -e "$dt/chosen/rootdisk" ]; then
+    layout=fit
+    vol="$part/of_node/volumes/ubi-volume-fit"
+    if ! bounded "$(cells "$dt/chosen/rootdisk")" 1 4294967294 ||
+        ! cmp -s "$dt/chosen/rootdisk" "$vol/phandle" ||
+        [ "$(dt_string "$vol/volname")" != fit ] ||
+        [ "$(dt_string "$part/of_node/compatible")" != linux,ubi ]; then
+        stop 'rootdisk 未指向 NAND ubi 分区的 fit 卷。'
+    fi
+    if [ -r "$root/proc/cmdline" ]; then
+        awk '{for (i=1; i<=NF; i++) if ($i ~ /^root=/ && $i != "root=/dev/fit0") exit 1}' \
+            "$root/proc/cmdline" || stop '实际根设备与 FIT 布局冲突。'
+    fi
+else
+    layout="split"
+    if [ ! -d "$dt/chosen" ] || [ -e "$part/of_node/volumes" ] ||
+        [ -e "$root/sys/class/block/fit0" ]; then
+        stop '设备树或块设备与分卷布局冲突。'
+    fi
+    if [ -e "$part/of_node/compatible" ]; then
+        [ "$(dt_string "$part/of_node/compatible")" = linux,ubi ] || stop 'ubi 分区类型不兼容。'
+    fi
+    if [ -e "$dt/chosen/u-boot,bootconf" ]; then
+        [ "$(dt_string "$dt/chosen/u-boot,bootconf")" = config-1 ] || stop 'U-Boot 未使用 config-1。'
+    fi
+    for args in "$dt/chosen/bootargs" "$dt/chosen/bootargs-override" "$root/proc/cmdline"; do
+        [ -r "$args" ] || continue
+        dt_string "$args" | awk '{
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^root=/ && $i != "root=/dev/ubiblock0_1") exit 1
+                if ($i ~ /^ubi\.mtd=/ && $i !~ /^ubi\.mtd=(ubi|4)$/) exit 1
+            }
+        }' || stop '启动参数与分卷根文件系统冲突。'
+    done
+    # 仅核对 fw_env.config 中的位置，不读取 U-Boot 环境内容。
+    awk '!/^[[:space:]]*(#|$)/ {
+        if (++n != 1 || NF != 4 || $1 != "/dev/mtd1" || $2 != "0x0" ||
+            $3 != "0x80000" || $4 != "0x20000") exit 1
+    } END {if (n != 1) exit 1}' "$root/etc/fw_env.config" ||
+        stop '分卷布局需要唯一的 /dev/mtd1 0x0 0x80000 0x20000 环境配置。'
+fi
 size=$(attr "$part/size")
 offset=$(attr "$part/offset")
 page=$(attr "$part/writesize")
@@ -84,7 +122,7 @@ printf '坏块 %s，已纠正位错误 %s，ECC 失败 %s\n' "$(attr "$part/bad_
 [ "$page/$erase" = 2048/131072 ] || stop '仅支持 2 KiB 页和 128 KiB 擦除块。'
 [ "$(attr "$part/ecc_failures")" = 0 ] || stop 'ECC 失败计数异常或缺失。'
 
-log=$(dmesg 2>/dev/null | grep -iv 'command line' | grep -iE 'spi[-_ ]?nand|nmbm|mtk.bmt|signature (not )?found|info table' || :)
+log=$(dmesg 2>/dev/null | grep -iv 'command line' | grep -iE 'spi[-_ ]?nand|nmbm|mtk.bmt|signature (not )?found|info table|No spare unmapped blocks' || :)
 chip=$(printf '%s\n' "$log" | sed -n 's/^.*: \(.*\) SPI NAND was found.*$/\1/p')
 flash=$(printf '%s\n' "$log" | awk 'tolower($0) ~ /spi[-_ ]?nand.* mib, block size:/ {
     for (i=2; i<=NF; i++) if ($i=="MiB,") print $(i-1)
@@ -108,6 +146,12 @@ for p in "$mtd"/mtd[0-9]*; do
     [ -d "$p/of_node" ] || continue
     [ "$(readlink -f "$p/of_node/..")" = "$parts" ] || continue
     name=$(attr "$p/name")
+    if [ "$layout" = split ]; then
+        case "${p##*/}:$name" in
+            mtd0:bl2|mtd1:u-boot-env|mtd2:factory|mtd3:fip|mtd4:ubi) ;;
+            *) stop '分卷布局的 MTD 编号或顺序错误。' ;;
+        esac
+    fi
     case "$name" in
         bl2) start=0; len=$((0x100000)) ;;
         u-boot-env) start=$((0x100000)); len=$((0x80000)) ;;
@@ -140,11 +184,17 @@ for prop in "$spi"/mediatek,bmt* "$spi"/mediatek,bbt* "$spi"/mediatek,nmbm* "$sp
     esac
 done
 if [ -e "$spi/mediatek,nmbm" ]; then
-    if ! printf '%s\n' "$log" | grep -q 'NMBM has been successfully attached' ||
-        printf '%s\n' "$log" | grep -qiE 'Signature not found|NMBM configuration mismatch|not creating NMBM|NMBM has been successfully created'; then
+    if [ "$(printf '%s\n' "$log" | grep -c 'NMBM has been successfully attached')" != 1 ] ||
+        printf '%s\n' "$log" | grep -qiE 'Signature not found|NMBM configuration mismatch|not creating NMBM|NMBM has been successfully created|Device is now read-only'; then
         stop '设备树声明了 NMBM，但日志无法确认已有映射表成功挂接。'
     fi
     [ "$((offset + size + 4 * erase))" -le "$limit" ] || stop 'NMBM 管理空间不足。'
+    # 现有签名记录的管理区起点可能不同于按 ratio 和 blocks 推算的搜索边界。
+    boundary=$(printf '%s\n' "$log" | sed -n 's/.*NMBM management region starts at block \([0-9][0-9]*\).*/\1/p')
+    if [ -n "$boundary" ]; then
+        bounded "$boundary" "$(((offset + size) / erase))" "$((limit / erase - 4))" ||
+            stop 'UBI 边界与 NMBM 管理区冲突。'
+    fi
     if [ "$mode" = custom ]; then
         ratio=1
         blocks=256
@@ -174,30 +224,67 @@ elif printf '%s\n' "$log" | grep -qiE 'nmbm|mtk.bmt|signature (not )?found'; the
     stop '设备树与坏块映射日志冲突。'
 fi
 
-# 只接受由该 MTD 挂接的 UBI 和对应的可写 rootfs_data 卷。
-for dev in "$ubi"/ubi[0-9]*; do
-    [ "$(attr "$dev/mtd_num")" = "${part##*mtd}" ] || continue
-    [ "$(attr "$dev/ro_mode")" = 0 ] || stop 'UBI 状态异常或只读。'
-    fit=''
-    data=''
-    for v in "$dev"_*; do
-        case "$(attr "$v/name")" in
-            fit) fit=${v##*/} ;;
-            rootfs_data) data=${v##*/} ;;
-            *) continue ;;
-        esac
-        [ "$(attr "$v/corrupted")/$(attr "$v/upd_marker")" = 0/0 ] ||
-            stop "UBI 卷 ${v##*/} 损坏或更新未完成。"
-    done
-    [ -n "$fit" ] || stop '缺少 fit 卷。'
-    [ -n "$data" ] || stop '缺少 rootfs_data 卷。'
-    awk -v vol="$data" -v dev="${dev##*/}" '
-        $2=="/overlay" && $3=="ubifs" && $4 ~ /(^|,)rw(,|$)/ &&
-        ($1=="/dev/"vol || $1==dev":rootfs_data" || (dev=="ubi0" && $1=="ubi:rootfs_data")) {ok=1}
-        END {exit !ok}' "$root/proc/mounts" || stop '未确认 /overlay 挂载自可写的 rootfs_data。'
-    printf '%s 已挂接，fit=%s，rootfs_data=%s，/overlay 可读写\n' "${dev##*/}" "$fit" "$data"
-    echo 'GitHub Actions 建议值（仅依据当前 Linux，请另行确认 U-Boot）'
-    printf 'ram=%s\nubi_size=0x%x\nnmbm=%s\nnmbm_params=%s\n' "$ram" "$size" "$mode" "$params"
-    exit 0
+# 只接受由该 MTD 挂接的唯一 UBI，避免用其他闪存的卷补齐当前布局。
+dev=''
+for candidate in "$ubi"/ubi[0-9]*; do
+    [ -f "$candidate/mtd_num" ] || continue
+    [ "$(attr "$candidate/mtd_num")" = "${part##*mtd}" ] || continue
+    [ -z "$dev" ] || stop '同一 MTD 上出现多个 UBI 设备。'
+    dev=$candidate
 done
-stop '未找到对应的 UBI 设备。'
+[ -n "$dev" ] || stop '未找到对应的 UBI 设备。'
+[ "$(attr "$dev/ro_mode")" = 0 ] || stop 'UBI 状态异常或只读。'
+fit=''
+data=''
+count=0
+for v in "$dev"_*; do
+    name=$(attr "$v/name")
+    id=${v##*/}
+    if [ "$layout" = split ]; then
+        case "$id:$name" in
+            ubi0_0:kernel|ubi0_1:rootfs) ;;
+            ubi0_2:rootfs_data) data=$id ;;
+            *) stop '分卷布局应仅含依次编号的 kernel、rootfs、rootfs_data。' ;;
+        esac
+        [ "$(attr "$v/type")" = dynamic ] || stop "分卷布局要求 $id 为动态卷。"
+        count=$((count + 1))
+    else
+        case "$name" in
+            fit) [ -z "$fit" ] || stop 'fit 卷重复。'; fit=$id ;;
+            rootfs_data) [ -z "$data" ] || stop 'rootfs_data 卷重复。'; data=$id ;;
+            kernel|rootfs) stop 'fit 卷与分卷系统混用。' ;;
+            *) continue ;;  # 部分 FIT 设备另有 U-Boot 环境卷。
+        esac
+    fi
+    [ "$(attr "$v/corrupted")/$(attr "$v/upd_marker")" = 0/0 ] ||
+        stop "UBI 卷 $id 损坏或更新未完成。"
+done
+if [ "$layout" = split ]; then
+    [ "$count" = 3 ] || stop '未找到完整的三个 UBI 动态卷。'
+    # /proc/mounts 常把根设备显示为 /dev/root。按设备号核实实际的 /rom。
+    block=$(attr "$root/sys/class/block/ubiblock0_1/dev")
+    awk -v block="$block" '
+        $5=="/rom" {
+            n++
+            if (block ~ /^[0-9]+:[0-9]+$/ && $3==block && $4=="/" && $6 ~ /(^|,)ro(,|$)/ &&
+                $0 ~ / - squashfs /) ok=1
+        }
+        END {exit !(n==1 && ok)}' "$root/proc/self/mountinfo" ||
+        stop '未确认 /rom 挂载自 ubiblock0_1 的只读 SquashFS。'
+    echo 'ubi0 已挂接，kernel=ubi0_0，rootfs=ubi0_1，/rom 为只读 SquashFS'
+else
+    [ -n "$fit" ] || stop '缺少 fit 卷。'
+    printf '%s 已挂接，fit=%s\n' "${dev##*/}" "$fit"
+fi
+[ -n "$data" ] || stop '缺少 rootfs_data 卷。'
+awk -v vol="$data" -v dev="${dev##*/}" '
+    $2=="/overlay" {
+        n++
+        if ($3=="ubifs" && $4 ~ /(^|,)rw(,|$)/ &&
+            ($1=="/dev/"vol || $1==dev":rootfs_data" || (dev=="ubi0" && $1=="ubi:rootfs_data"))) ok=1
+    }
+    END {exit !(n==1 && ok)}' "$root/proc/mounts" || stop '未确认 /overlay 挂载自可写的 rootfs_data。'
+printf 'rootfs_data=%s，/overlay 可读写\n' "$data"
+echo 'GitHub Actions 建议值（仅依据当前 Linux，请另行确认 U-Boot）'
+printf 'volume_layout=%s\nram=%s\nubi_size=0x%x\nnmbm=%s\nnmbm_params=%s\n' \
+    "$layout" "$ram" "$size" "$mode" "$params"

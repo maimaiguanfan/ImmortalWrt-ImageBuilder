@@ -20,6 +20,11 @@ UBI = Path("sys/class/ubi")
 LOG = ("[ 1.2] spi-nand spi0.0: Winbond W25N04KV SPI NAND was found.\n"
        "[ 1.3] spi-nand spi0.0: 512 MiB, block size: 128 KiB, page size: 2048, OOB size: 128\n")
 ATTACHED = "[ 1.4] NMBM has been successfully attached\n"
+NMBM_LOG = (LOG.replace("Winbond W25N04KV", "Winbond") +
+            "[ 1.3] Signature found at block 4095 [0x1ffe0000]\n"
+            "[ 1.4] NMBM management region starts at block 4032 [0x1f800000]\n" + ATTACHED)
+ENV = "/dev/mtd1 0x0 0x80000 0x20000"
+ROM = "30 28 254:0 / /rom ro,relatime - squashfs /dev/root ro,errors=continue"
 
 
 def cells(*words):
@@ -62,11 +67,29 @@ class Detect(unittest.TestCase):
             self.write(part / key, val)
         self.write(UBI / "ubi0/mtd_num", 4)
         self.write(UBI / "ubi0/ro_mode", 0)
-        for i, name in enumerate(("fit", "rootfs_data")):
+        self.volumes("fit", "rootfs_data")
+
+    def volumes(self, *names):
+        for i, name in enumerate(names):
             vol = UBI / f"ubi0_{i}"
             self.write(vol / "name", name)
+            self.write(vol / "type", "dynamic")
             self.write(vol / "corrupted", 0)
             self.write(vol / "upd_marker", 0)
+
+    def split(self):
+        (self.root / DT / "chosen/rootdisk").unlink()
+        node = self.root / SPI / "partitions/partition@580000"
+        (node / "compatible").unlink()
+        (node / "volumes").rename(self.root / "unused-fit-volumes")
+        self.write(DT / "chosen/u-boot,bootconf", b"config-1\0")
+        self.write("etc/fw_env.config", "# Device offset size erase\n" + ENV + " ")
+        self.write("proc/cmdline", "")
+        self.write("proc/mounts", "/dev/root /rom squashfs ro,relatime 0 0\n"
+                                  "/dev/ubi0_2 /overlay ubifs rw,noatime,ubi=0,vol=2 0 0")
+        self.write("proc/self/mountinfo", ROM)
+        self.write("sys/class/block/ubiblock0_1/dev", "254:0")
+        self.volumes("kernel", "rootfs", "rootfs_data")
 
     def write(self, path, value):
         path = self.root / path
@@ -86,15 +109,19 @@ class Detect(unittest.TestCase):
         run = self.run_over_stdin(SCRIPT)
         if expected is None:
             self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertNotIn("\nvolume_layout=", run.stdout)
             self.assertNotIn("\nram=", run.stdout)
         else:
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
             self.assertIn(expected, run.stdout)
-            values = dict(line.split("=", 1) for line in run.stdout.splitlines()[-4:])
-            Layout(values["ram"], values["ubi_size"], values["nmbm"], values["nmbm_params"])
+            values = dict(line.split("=", 1) for line in run.stdout.splitlines()[-5:])
+            self.assertEqual(list(values), ["volume_layout", "ram", "ubi_size", "nmbm", "nmbm_params"])
+            layout = Layout(values["ram"], values["ubi_size"], values["nmbm"],
+                            values["nmbm_params"], values["volume_layout"])
+            self.assertEqual(layout.fields, values)
 
     def test_raw(self):
-        self.detect("ram=1024\nubi_size=0x1ea00000\nnmbm=raw\nnmbm_params=\n")
+        self.detect("volume_layout=fit\nram=1024\nubi_size=0x1ea00000\nnmbm=raw\nnmbm_params=\n")
         self.write("proc/meminfo", "MemTotal: 500000 kB")
         self.detect()  # inconsistent with DT
         self.write(DT / "memory@40000000/reg", cells(0, 0x40000000, 0, 512 << 20))
@@ -121,6 +148,91 @@ class Detect(unittest.TestCase):
             with self.subTest(key=key):
                 self.reject(SPI / ("mediatek,bmt-" + key), value)
         self.write("boot", LOG + "Signature not found")
+        self.detect()
+
+    def test_split_490m_nmbm(self):
+        self.split()
+        self.write("boot", NMBM_LOG)
+        self.write("proc/meminfo", "MemTotal: 1009220 kB")
+        self.write(SPI / "mediatek,nmbm", b"")
+        self.write(SPI / "mediatek,bmt-max-ratio", cells(1))
+        self.write(SPI / "mediatek,bmt-max-reserved-blocks", cells(64))
+        self.detect("volume_layout=split\nram=1024\nubi_size=0x1ea00000\n"
+                    "nmbm=custom\nnmbm_params=ratio=1,blocks=64\n")
+        self.reject("boot", NMBM_LOG.replace("block 4032", "block 3900"))
+        self.reject("boot", NMBM_LOG + ATTACHED)
+        self.reject("boot", NMBM_LOG + "No spare unmapped blocks. Device is now read-only")
+        self.reject("boot", LOG)
+        self.reject(SPI / "mediatek,bmt-force-create", b"")
+
+    def test_split_variants(self):
+        self.split()
+        self.write("proc/meminfo", "MemTotal: 490000 kB")
+        self.write(DT / "memory@40000000/reg", cells(0, 0x40000000, 0, 512 << 20))
+        size = 0xEF20000
+        self.write("boot", LOG.replace("512 MiB", "256 MiB"))
+        self.write(MTD / "mtd4/size", size)
+        self.write(MTD / "mtd4/of_node/reg", cells(0x580000, size))
+        self.detect("volume_layout=split\nram=512\nubi_size=0xef20000\nnmbm=raw\nnmbm_params=\n")
+        self.write("boot", LOG.replace("512 MiB", "256 MiB") + ATTACHED)
+        self.write(SPI / "mediatek,nmbm", b"")
+        self.write("proc/mounts", "ubi0:rootfs_data /overlay ubifs rw,noatime 0 0")
+        self.detect("volume_layout=split\nram=512\nubi_size=0xef20000\nnmbm=default\nnmbm_params=\n")
+        self.write(MTD / "mtd4/size", size + 1)
+        self.write(MTD / "mtd4/of_node/reg", cells(0x580000, size + 1))
+        self.detect()
+
+    def test_split_rejects_wrong_boot_or_mount(self):
+        self.split()
+        for path, value in [
+            (DT / "chosen/rootdisk", cells(18)), (DT / "chosen/u-boot,bootconf", b"config-2\0"),
+            (DT / "chosen/bootargs-override", b"root=/dev/fit0 rootwait\0"),
+            ("proc/cmdline", "root=/dev/mmcblk0p1"), ("proc/cmdline", "ubi.mtd=3"),
+            ("sys/class/block/fit0", ""), ("sys/class/block/ubiblock0_1/dev", "254:1"),
+            ("proc/self/mountinfo", ROM.replace("ro,relatime", "rw,relatime")),
+            ("proc/self/mountinfo", ROM.replace("squashfs", "ext4")),
+            ("proc/mounts", "/dev/ubi0_1 /overlay ubifs rw"),
+            ("etc/fw_env.config", ENV.replace("mtd1", "mtd2")),
+            ("etc/fw_env.config", ENV.replace("0x80000", "0x20000")),
+            ("etc/fw_env.config", ENV + "\n" + ENV),
+        ]:
+            with self.subTest(path=path, value=value):
+                self.reject(path, value)
+
+    def test_split_rejects_wrong_devices_and_volumes(self):
+        self.split()
+        for path, value in [
+            (UBI / "ubi0_0/name", "fit"), (UBI / "ubi0_0/type", "static"),
+            (UBI / "ubi0_1/name", "rootfs_data"), (UBI / "ubi0_2/name", "rootfs"),
+            (UBI / "ubi0_0/corrupted", 1), (UBI / "ubi0_1/upd_marker", 1),
+            (UBI / "ubi0_2/corrupted", 1), (UBI / "ubi0/mtd_num", 3),
+            (UBI / "ubi1/mtd_num", 4), (MTD / "mtd5/name", "ubi"),
+        ]:
+            with self.subTest(path=path, value=value):
+                self.reject(path, value)
+        self.volumes("kernel", "rootfs", "rootfs_data", "data")
+        self.detect()
+
+    def test_split_requires_mtd_sequence(self):
+        self.split()
+        (self.root / MTD / "mtd1").rename(self.root / MTD / "mtd5")
+        self.detect()
+        (self.root / MTD / "mtd5").rename(self.root / MTD / "mtd1")
+        (self.root / MTD / "mtd4").rename(self.root / MTD / "mtd5")
+        self.write(UBI / "ubi0/mtd_num", 5)
+        self.detect()
+
+    def test_fit_with_environment_volumes(self):
+        self.volumes("fit", "rootfs_data", "ubootenv", "ubootenv2")
+        self.write("proc/cmdline", "root=/dev/fit0 rootwait")
+        self.detect("volume_layout=fit")
+        self.reject("proc/cmdline", "root=/dev/ubiblock0_1")
+        self.volumes("fit", "rootfs_data", "kernel", "rootfs")
+        self.detect()
+
+    def test_no_split_fallback_for_incomplete_fit(self):
+        self.split()
+        (self.root / "unused-fit-volumes").rename(self.root / SPI / "partitions/partition@580000/volumes")
         self.detect()
 
     def reject(self, path, value):
@@ -178,6 +290,13 @@ class Detect(unittest.TestCase):
         self.check_image(default, False)
         self.write(SPI / "mediatek,bmt-max-reserved-blocks", cells(64))
         self.check_image(custom, False)
+
+    def test_checker_rejects_same_size_wrong_volume_layout(self):
+        split = Layout("1024", "490MiB", volume_layout="split")
+        self.check_image(split, False)
+        self.split()
+        self.check_image(Layout("1024", "490MiB"), False)
+        self.check_image(split, True)
 
     def test_checker_refuses_other_boards(self):
         for board in ("cudy,tr3000-256mb-v1", "other,device"):

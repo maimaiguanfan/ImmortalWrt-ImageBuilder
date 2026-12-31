@@ -90,7 +90,7 @@ class Release:
             return path
         return fetch([f"{m}/{remote}" for m in self.mirrors], path, **kwargs)
 
-    def metadata(self, profile):
+    def metadata(self):
         # A rolling snapshot can change between requests. Keep each signed pair together.
         folder = self.cache
         folder.mkdir(parents=True, exist_ok=True)
@@ -121,7 +121,7 @@ class Release:
                             sha256=self.sums["profiles.json"])
         p = self.profiles = json.loads(overview.read_bytes())
         require(p["version_number"] == self.version and p["target"] == TARGET
-                and p["arch_packages"] == ARCH and profile in p["profiles"], "设备或版本与官方清单不符")
+                and p["arch_packages"] == ARCH and p["profiles"], "平台或版本与官方清单不符")
         k = p["linux_kernel"]
         self.abi = f"{k['version']}-{k['release']}-{k['vermagic']}"
         print(f"ImmortalWrt {self.version} {p['version_code']} / {TARGET} / {self.abi} (usign OK)")

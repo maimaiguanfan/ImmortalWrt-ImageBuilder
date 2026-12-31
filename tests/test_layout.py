@@ -26,12 +26,13 @@ class Inputs(unittest.TestCase):
     def test_hardware_fields(self):
         for mode in ("raw", "default"):
             self.assertEqual(dt.Layout(mode=mode).fields, {
-                "ram": "512", "ubi_size": "0x7200000", "nmbm": mode, "nmbm_params": ""})
+                "volume_layout": "fit", "ram": "512", "ubi_size": "0x7200000",
+                "nmbm": mode, "nmbm_params": ""})
         self.assertEqual(dt.Layout(mode="custom", params="1,64").fields["nmbm_params"],
                          "ratio=1,blocks=64")
         params = "oob=64,range=0x0000-0x580000+0x600000-0xA00000,blocks=128,ratio=1"
         self.assertEqual(dt.Layout("1024", "490MiB", "custom", params).fields, {
-            "ram": "1024", "ubi_size": "0x1ea00000", "nmbm": "custom",
+            "volume_layout": "fit", "ram": "1024", "ubi_size": "0x1ea00000", "nmbm": "custom",
             "nmbm_params": "ratio=1,blocks=128,range=0x0-0x580000+0x600000-0xa00000,oob=64"})
 
     def test_unsafe_layout_rejected(self):

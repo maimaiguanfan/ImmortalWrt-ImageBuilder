@@ -7,7 +7,7 @@ on:
         description: ImmortalWrt 版本
         type: choice
         options: ["25.12.3", "25.12-SNAPSHOT", "25.12.2"]
-        default: "25.12-SNAPSHOT"
+        default: "25.12.3"
       packages:
         description: 软件包清单，空格分隔，-包名排除默认包。LuCI 中文包自动匹配
         type: string
@@ -33,24 +33,33 @@ on:
         description: USB 5G CPE 驱动及工具（UDX710 等）
         type: boolean
         default: false
+      modified:
+        description: 启用魔改硬件（预设 1 GiB + W25N04KV 三卷。关闭时忽略下方参数，输出原版 ITB）
+        type: boolean
+        default: false
+      volume_layout:
+        description: UBI 启动布局（split 三卷 BIN，fit 单独 fit 启动卷 ITB）
+        type: choice
+        options: ["split", "fit"]
+        default: "split"
       ram:
-        description: NAND 设备运行内存（MiB）
+        description: NAND 设备内存（MiB）
         type: choice
         options: ["512", "1024"]
-        default: "512"
+        default: "1024"
       ubi_size:
-        description: UBI 长度（原版留空，扩容请填实机 size，例如 1ea00000 或 490MiB）
+        description: UBI 分区长度（填 /proc/mtd 的 size 或 MiB，非闪存总容量）
         type: string
-        default: ""
+        default: "490MiB"
       nmbm:
-        description: NAND 映射（raw 原版，default 已有 NMBM，custom 已有 NMBM 自定义）
+        description: NAND 映射（raw 无映射，default 已有默认 NMBM，custom 已有自定义 NMBM）
         type: choice
         options: ["raw", "default", "custom"]
-        default: "raw"
+        default: "custom"
       nmbm_params:
-        description: 仅 custom 填写实测参数，如 ratio=1,blocks=64。不会创建映射表
+        description: 仅 custom 使用，按实机填写 ratio、blocks 等参数
         type: string
-        default: ""
+        default: "ratio=1,blocks=64"
 
 permissions:
   contents: read
@@ -65,6 +74,8 @@ jobs:
       maofan: ${{ inputs.maofan }}
       lucky: ${{ inputs.lucky }}
       usb: ${{ inputs.usb }}
+      modified: ${{ inputs.modified }}
+      volume_layout: ${{ inputs.volume_layout }}
       ram: ${{ inputs.ram }}
       ubi_size: ${{ inputs.ubi_size }}
       nmbm: ${{ inputs.nmbm }}

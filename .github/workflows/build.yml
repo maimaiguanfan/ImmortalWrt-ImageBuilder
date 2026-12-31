@@ -5,6 +5,9 @@ on:
       device:
         type: string
         required: true
+      profile:
+        type: string
+        default: ""
       version:
         type: string
         required: true
@@ -20,15 +23,21 @@ on:
       usb:
         type: boolean
         required: true
+      modified:
+        type: boolean
+        default: false
+      volume_layout:
+        type: string
+        default: ""
       ram:
         type: string
-        default: "512"
+        default: ""
       ubi_size:
         type: string
         default: ""
       nmbm:
         type: string
-        default: raw
+        default: ""
       nmbm_params:
         type: string
         default: ""
@@ -65,13 +74,17 @@ jobs:
           restore-keys: |
             filogic-v1-${{ inputs.version }}-
       - name: 下载、验签、打包及解包验证
+        id: build
         env:
           DEVICE: ${{ inputs.device }}
+          PROFILE: ${{ inputs.profile }}
           RELEASE: ${{ inputs.version }}
           PACKAGE_TEXT: ${{ inputs.packages }}
           USE_MAOFAN: ${{ inputs.maofan }}
           LUCKY_CHANNEL: ${{ inputs.lucky }}
           USB_CPE: ${{ inputs.usb }}
+          MODIFIED: ${{ inputs.modified }}
+          VOLUME_LAYOUT: ${{ inputs.volume_layout }}
           RAM_MIB: ${{ inputs.ram }}
           UBI_SIZE: ${{ inputs.ubi_size }}
           MAPPING: ${{ inputs.nmbm }}
@@ -82,15 +95,25 @@ jobs:
           flags=()
           if [[ "$USE_MAOFAN" == true ]]; then flags+=(--maofan); else flags+=(--no-maofan); fi
           if [[ "$USB_CPE" == true ]]; then flags+=(--usb); else flags+=(--no-usb); fi
-          /usr/bin/python3 -u scripts/build.py "$DEVICE" --version="$RELEASE" \
-            --packages="$PACKAGE_TEXT" --lucky="$LUCKY_CHANNEL" "${flags[@]}" \
-            --ram="$RAM_MIB" --ubi-size="$UBI_SIZE" \
-            --nmbm="$MAPPING" --nmbm-params="$MAPPING_PARAMS"
+          if [[ "$MODIFIED" == true ]]; then
+            flags+=(--modified)
+            if [[ -n "$VOLUME_LAYOUT" ]]; then flags+=(--volume-layout="$VOLUME_LAYOUT"); fi
+            if [[ -n "$RAM_MIB" ]]; then flags+=(--ram="$RAM_MIB"); fi
+            if [[ -n "$UBI_SIZE" ]]; then flags+=(--ubi-size="$UBI_SIZE"); fi
+            if [[ -n "$MAPPING" ]]; then flags+=(--nmbm="$MAPPING"); fi
+            if [[ "$MAPPING" == custom ]]; then flags+=(--nmbm-params="$MAPPING_PARAMS"); fi
+          fi
+          /usr/bin/python3 -u scripts/build.py "$DEVICE" --version="$RELEASE" --profile="$PROFILE" \
+            --packages="$PACKAGE_TEXT" --lucky="$LUCKY_CHANNEL" "${flags[@]}"
           (
             cd dist/*/
             sha256sum -c SHA256SUMS
+            profile=$(/usr/bin/python3 -c 'import json; print(json.load(open("build-info.json"))["profile"])')
+            echo "profile=$profile" >> "$GITHUB_OUTPUT"
+            suffix=$(/usr/bin/python3 -c 'import json; t=json.load(open("build-info.json"))["layout_tag"]; print("-"+t if t else "")')
+            echo "layout=$suffix" >> "$GITHUB_OUTPUT"
             {
-              echo '### 构建和校验结果'
+              echo "### $profile 构建和校验结果"
               echo '~~~'
               if [[ -f layout.txt ]]; then cat layout.txt; fi
               cat verify.log SHA256SUMS
@@ -100,7 +123,7 @@ jobs:
       - name: 保存已校验固件和构建清单
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ inputs.device }}-${{ inputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.device == 'custom' && steps.build.outputs.profile || inputs.device }}${{ steps.build.outputs.layout }}-${{ inputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
